@@ -3,6 +3,7 @@ import logging
 import os
 from homeassistant.components.light import (
     LightEntity,
+    LightEntityFeature,
     ColorMode,
     ATTR_BRIGHTNESS,
     ATTR_TRANSITION,
@@ -11,12 +12,27 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util.yaml import load_yaml
 from homeassistant.util import slugify
 
 from .const import DOMAIN, SERVICE_TURN_ON_ADAPTIVE
+from .runtime import area_light_entities, begin_area_command
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _normalize_scene_states(states):
+    """Accept the same scalar and boolean state forms as native HA scenes."""
+    result = {}
+    for entity_id, value in states.items():
+        state = dict(value) if isinstance(value, dict) else {"state": value}
+        if isinstance(state.get("state"), bool):
+            state["state"] = "on" if state["state"] else "off"
+        if state.get("color_temp_kelvin") is None and state.get("color_temp"):
+            state["color_temp_kelvin"] = int(1000000 / state["color_temp"])
+        result[entity_id] = state
+    return result
 
 def _get_scene_entity_states(hass: HomeAssistant, scene_id: str) -> dict:
     """Read scenes.yaml and return the entity states for a given scene."""
@@ -27,10 +43,17 @@ def _get_scene_entity_states(hass: HomeAssistant, scene_id: str) -> dict:
         scenes = load_yaml(path)
         if not scenes or not isinstance(scenes, list):
             return {}
+        registry = hass.data.get(er.DATA_REGISTRY)
+        entry = registry.async_get(scene_id) if registry else None
+        if entry is not None:
+            for scene in scenes:
+                if str(scene.get("id")) == entry.unique_id:
+                    return _normalize_scene_states(scene.get("entities", {}))
+            return {}
         for scene in scenes:
             name = scene.get("name", "")
             if f"scene.{slugify(name)}" == scene_id or scene.get("id") == scene_id.replace("scene.", ""):
-                return scene.get("entities", {})
+                return _normalize_scene_states(scene.get("entities", {}))
     except Exception as e:
         _LOGGER.error("Error reading scenes.yaml: %s", e)
     return {}
@@ -42,9 +65,11 @@ def _interpolate_value(val1, val2, fraction):
 
 def _get_brightness(state_dict):
     """Get brightness from a state dict, defaulting appropriately if missing."""
+    if state_dict.get("state") == "off":
+        return 0
     b = state_dict.get("brightness")
     if b is None:
-        return 0 if state_dict.get("state") == "off" else 255
+        return 255
     return b
 
 def _apply_interpolated_attribute(service_data, attr_name, lower_state, upper_state, fraction):
@@ -52,13 +77,21 @@ def _apply_interpolated_attribute(service_data, attr_name, lower_state, upper_st
     if attr_name in lower_state and attr_name in upper_state:
         val1 = lower_state[attr_name]
         val2 = upper_state[attr_name]
+        # Scenes can store null color attributes, especially for lights that are off.
+        # Resolve missing values before deciding whether to interpolate a list or scalar.
+        if val1 is None and val2 is None:
+            return
+        if val1 is None:
+            val1 = val2
+        if val2 is None:
+            val2 = val1
         if isinstance(val1, (list, tuple)) and isinstance(val2, (list, tuple)) and len(val1) == len(val2):
             service_data[attr_name] = [int(_interpolate_value(v1, v2, fraction)) for v1, v2 in zip(val1, val2)]
         else:
             service_data[attr_name] = int(_interpolate_value(val1, val2, fraction))
-    elif attr_name in upper_state and lower_state.get("state") == "off":
+    elif upper_state.get(attr_name) is not None and lower_state.get("state") == "off":
         service_data[attr_name] = upper_state[attr_name]
-    elif attr_name in lower_state and upper_state.get("state") == "off":
+    elif lower_state.get(attr_name) is not None and upper_state.get("state") == "off":
         service_data[attr_name] = lower_state[attr_name]
 
 async def async_setup_platform(
@@ -100,7 +133,7 @@ async def async_setup_platform(
 
     @callback
     def _async_entity_registry_updated(event: Event) -> None:
-        if event.data.get("action") == "create":
+        if event.data.get("action") in ("create", "update"):
             entity_id = event.data.get("entity_id")
             if entity_id and entity_id.startswith("scene."):
                 entity = entity_reg.async_get(entity_id)
@@ -127,6 +160,7 @@ class AdaptiveSceneLight(LightEntity):
         self._attr_unique_id = f"scene_manager_light_virtual_{area_id}"
         self._attr_color_mode = ColorMode.BRIGHTNESS
         self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+        self._attr_supported_features = LightEntityFeature.TRANSITION
         self._attr_is_on = False
         self._attr_brightness = 255
         self._light_entities = []
@@ -135,27 +169,10 @@ class AdaptiveSceneLight(LightEntity):
 
     async def async_added_to_hass(self):
         """Run when entity about to be added to hass."""
-        from homeassistant.helpers import entity_registry as er
-        from homeassistant.helpers import device_registry as dr
         from homeassistant.helpers.event import async_track_state_change_event
         from homeassistant.core import callback
 
-        entity_reg = er.async_get(self.hass)
-        device_reg = dr.async_get(self.hass)
-        
-        devices_in_area = {
-            device.id
-            for device in device_reg.devices.values()
-            if device.area_id == self._area_id
-        }
-        
-        self._light_entities = []
-        for entity in entity_reg.entities.values():
-            if entity.domain == "light" and entity.entity_id != self.entity_id:
-                if entity.area_id == self._area_id or (entity.area_id is None and entity.device_id in devices_in_area):
-                    self._light_entities.append(entity.entity_id)
-                    
-        _LOGGER.warning("SceneManager Light %s tracking entities: %s", self._area_id, self._light_entities)
+        remove_tracking = None
 
         @callback
         def _async_light_state_changed(event):
@@ -184,14 +201,27 @@ class AdaptiveSceneLight(LightEntity):
                 self._update_state_from_lights()
                 self.async_write_ha_state()
 
-        if self._light_entities:
-            self._update_state_from_lights()
-            self.async_on_remove(
-                async_track_state_change_event(
-                    self.hass, self._light_entities, _async_light_state_changed
+        @callback
+        def refresh_tracking(event=None):
+            nonlocal remove_tracking
+            entities = sorted(area_light_entities(self.hass, self._area_id))
+            if entities != self._light_entities:
+                if remove_tracking is not None:
+                    remove_tracking()
+                self._light_entities = entities
+                remove_tracking = (
+                    async_track_state_change_event(self.hass, entities, _async_light_state_changed)
+                    if entities else None
                 )
-            )
-            
+            self._update_state_from_lights()
+            if event is not None:
+                self.async_write_ha_state()
+
+        refresh_tracking()
+        for event_type in ("entity_registry_updated", "device_registry_updated", "scene_manager_area_configured"):
+            self.async_on_remove(self.hass.bus.async_listen(event_type, refresh_tracking))
+        self.async_on_remove(lambda: remove_tracking() if remove_tracking else None)
+
         self.async_on_remove(
             self.hass.bus.async_listen("scene_manager_active_scene_changed", _async_scene_changed)
         )
@@ -199,6 +229,8 @@ class AdaptiveSceneLight(LightEntity):
     def _update_state_from_lights(self):
         """Update is_on based on child lights in the area."""
         if not getattr(self, "_light_entities", None):
+            self._attr_is_on = False
+            self._attr_brightness = None
             return
             
         any_on = False
@@ -208,7 +240,8 @@ class AdaptiveSceneLight(LightEntity):
             state = self.hass.states.get(entity_id)
             if state and state.state == "on":
                 any_on = True
-                total_brightness += state.attributes.get(ATTR_BRIGHTNESS, 255)
+                brightness = state.attributes.get(ATTR_BRIGHTNESS)
+                total_brightness += 255 if brightness is None else brightness
                 on_count += 1
                 
         self._attr_is_on = any_on
@@ -234,6 +267,7 @@ class AdaptiveSceneLight(LightEntity):
 
     async def async_turn_on(self, **kwargs):
         """Turn the light on, triggering adaptive scene or specific brightness."""
+        command_version = begin_area_command(self.hass, self._area_id)
         import time
         self._last_interaction_time = time.time()
         
@@ -268,12 +302,22 @@ class AdaptiveSceneLight(LightEntity):
 
                 lower_states = await self.hass.async_add_executor_job(_get_scene_entity_states, self.hass, lower[0])
                 upper_states = await self.hass.async_add_executor_job(_get_scene_entity_states, self.hass, upper[0])
+                if self.hass.data[DOMAIN]["command_versions"][self._area_id] != command_version:
+                    return
 
                 if lower_states or upper_states:
                     all_entities = set(lower_states.keys()) | set(upper_states.keys())
                     calls = []
                     
                     for entity_id in all_entities:
+                        if not entity_id.startswith("light."):
+                            endpoint = lower_states if fraction < 0.5 else upper_states
+                            if entity_id in endpoint:
+                                data = {"entities": {entity_id: endpoint[entity_id]}}
+                                if transition is not None:
+                                    data["transition"] = transition
+                                calls.append(("scene", "apply", data, None))
+                            continue
                         lower_state = lower_states.get(entity_id, {"state": "off"})
                         upper_state = upper_states.get(entity_id, {"state": "off"})
                         
@@ -299,18 +343,24 @@ class AdaptiveSceneLight(LightEntity):
                             
                         service_data["brightness"] = target_b
 
-                        color_mode = lower_state.get("color_mode", upper_state.get("color_mode"))
+                        color_mode = lower_state.get("color_mode") or upper_state.get("color_mode")
                         
                         if color_mode == "color_temp":
-                            _apply_interpolated_attribute(service_data, "color_temp_kelvin", lower_state, upper_state, fraction)
-                            _apply_interpolated_attribute(service_data, "color_temp", lower_state, upper_state, fraction)
-                        elif color_mode in ("hs", "xy", "rgb", "rgbw", "rgbww"):
-                            _apply_interpolated_attribute(service_data, "rgb_color", lower_state, upper_state, fraction)
+                            color_attributes = ("color_temp_kelvin", "color_temp")
+                        elif color_mode in ("rgbw", "rgbww"):
+                            color_attributes = (f"{color_mode}_color", "rgb_color")
+                        elif color_mode in ("hs", "xy", "rgb"):
+                            color_attributes = ("rgb_color",)
                         else:
-                            # Fallback if color_mode is missing
-                            _apply_interpolated_attribute(service_data, "color_temp_kelvin", lower_state, upper_state, fraction)
-                            _apply_interpolated_attribute(service_data, "color_temp", lower_state, upper_state, fraction)
-                            _apply_interpolated_attribute(service_data, "rgb_color", lower_state, upper_state, fraction)
+                            color_attributes = ("color_temp_kelvin", "color_temp", "rgb_color")
+
+                        # Home Assistant accepts only one color descriptor per command.
+                        for attribute in color_attributes:
+                            _apply_interpolated_attribute(service_data, attribute, lower_state, upper_state, fraction)
+                            if attribute in service_data:
+                                if attribute == "color_temp":
+                                    service_data["color_temp_kelvin"] = int(1000000 / service_data.pop(attribute))
+                                break
 
                         if service_data.get("brightness", 1) > 0:
                             calls.append(("light", "turn_on", service_data, None))
@@ -321,6 +371,7 @@ class AdaptiveSceneLight(LightEntity):
                         self._active_task.cancel()
                                 
                     self._active_task = self.hass.async_create_task(self._async_execute_calls(calls, config))
+                    self.hass.data[DOMAIN].setdefault("activation_tasks", {})[self._area_id] = self._active_task
                     
                     self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
                     self._attr_is_on = True
@@ -333,7 +384,9 @@ class AdaptiveSceneLight(LightEntity):
             data = {"brightness": kwargs[ATTR_BRIGHTNESS]}
             if transition is not None:
                 data["transition"] = transition
-            calls.append(("light", "turn_on", data, {"area_id": self._area_id}))
+            entities = area_light_entities(self.hass, self._area_id)
+            if entities:
+                calls.append(("light", "turn_on", data, {"entity_id": entities}))
             self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
         else:
             data = {"area_id": self._area_id}
@@ -345,20 +398,24 @@ class AdaptiveSceneLight(LightEntity):
             self._active_task.cancel()
             
         self._active_task = self.hass.async_create_task(self._async_execute_calls(calls, config))
+        self.hass.data[DOMAIN].setdefault("activation_tasks", {})[self._area_id] = self._active_task
             
         self._attr_is_on = True
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs):
         """Turn the light off, turning off all lights in the area."""
+        begin_area_command(self.hass, self._area_id)
         data = {}
         transition = kwargs.get(ATTR_TRANSITION)
         if transition is not None:
             data["transition"] = transition
             
-        await self.hass.services.async_call(
-            "light", "turn_off", data, target={"area_id": self._area_id}
-        )
+        entities = area_light_entities(self.hass, self._area_id)
+        if entities:
+            await self.hass.services.async_call(
+                "light", "turn_off", data, target={"entity_id": entities}
+            )
         self._attr_is_on = False
         self.async_write_ha_state()
 
@@ -376,7 +433,8 @@ class AdaptiveSceneLight(LightEntity):
 
             await _run_calls()
                     
-            if config.get("double_trigger"):
+            # Adaptive services own their scene retry; repeat only direct calls here.
+            if config.get("double_trigger") and not any(domain == DOMAIN for domain, *_ in calls):
                 await asyncio.sleep(config.get("double_trigger_delay", 0.5))
                 await _run_calls()
         except asyncio.CancelledError:

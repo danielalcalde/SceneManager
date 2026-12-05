@@ -5,9 +5,16 @@ class SceneManagerPanel extends HTMLElement {
   
   set hass(hass) {
     const firstLoad = !this._hass;
+    const registryChanged = !firstLoad && (
+      this._hass.entities !== hass.entities || this._hass.areas !== hass.areas ||
+      Object.keys(hass.states || {}).some(id => id.startsWith('scene.') &&
+        this._hass.states?.[id] !== hass.states[id])
+    );
     this._hass = hass;
     if (firstLoad) {
       this.init();
+    } else if (registryChanged) {
+      this.render();
     }
   }
 
@@ -35,10 +42,34 @@ class SceneManagerPanel extends HTMLElement {
       this.state.sceneBrightnesses = {};
     }
     
+    if (this._disconnected) return;
     this.render();
+    await this.subscribeSceneEvents();
+  }
+
+  connectedCallback() {
+    this._disconnected = false;
+    if (this._hass) this.subscribeSceneEvents();
+  }
+
+  disconnectedCallback() {
+    this._disconnected = true;
+    this._subscriptionVersion = (this._subscriptionVersion || 0) + 1;
+    this._subscribing = null;
+    this._unsubscribeScenes?.();
+    this._unsubscribeScenes = null;
+    if (this._toastTimeout) clearTimeout(this._toastTimeout);
+    this._loadRequestId = (this._loadRequestId || 0) + 1;
+    this._scheduleRequestId = (this._scheduleRequestId || 0) + 1;
+  }
+
+  async subscribeSceneEvents() {
+    if (this._disconnected || this._unsubscribeScenes || this._subscribing) return;
+    const version = this._subscriptionVersion = (this._subscriptionVersion || 0) + 1;
+    this._subscribing = version;
     try {
-      await this._hass.connection.subscribeEvents((event) => {
-        if (this.state.selectedArea && event.data.area_id === this.state.selectedArea) {
+      const unsubscribe = await this._hass.connection.subscribeEvents((event) => {
+        if (!this._disconnected && this.state.selectedArea && event.data.area_id === this.state.selectedArea) {
           this.setState({
             rotation: {
               ...this.state.rotation,
@@ -47,14 +78,24 @@ class SceneManagerPanel extends HTMLElement {
           });
         }
       }, "scene_manager_active_scene_changed");
+      if (this._disconnected || version !== this._subscriptionVersion) unsubscribe();
+      else this._unsubscribeScenes = unsubscribe;
     } catch (e) {
       console.error("Failed to subscribe to scene manager events:", e);
+    } finally {
+      if (this._subscribing === version) this._subscribing = null;
     }
   }
 
   setState(newState) {
     this.state = { ...this.state, ...newState };
     this.render();
+  }
+
+  escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, character => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[character]);
   }
 
   getAreasWithScenes() {
@@ -94,6 +135,8 @@ class SceneManagerPanel extends HTMLElement {
   }
 
   async fetchSchedules(areaId) {
+    const requestId = this._loadRequestId = (this._loadRequestId || 0) + 1;
+    this._scheduleRequestId = (this._scheduleRequestId || 0) + 1;
     this.setState({ loading: true });
     try {
       const response = await this._hass.callWS({
@@ -109,41 +152,50 @@ class SceneManagerPanel extends HTMLElement {
         type: "scene_manager/get_virtual_light_config",
         area_id: areaId
       });
+      if (requestId !== this._loadRequestId) return;
       
       this.setState({ 
         schedules: response || [], 
         rotation: rotationState || { excluded_scenes: [], scene_order: [], current_scene_id: null },
         virtual_light: virtualLightState || { enabled: true, interpolation_enabled: false, double_trigger: false, double_trigger_delay: 0.5, mapping: {} },
         loading: false, 
-        selectedArea: areaId 
+        selectedArea: areaId,
+        loadError: false
       });
       this.refreshActiveSchedule(response || []);
     } catch (e) {
+      if (requestId !== this._loadRequestId) return;
       console.error("Error fetching area data:", e);
-      this.setState({ schedules: [], rotation: { excluded_scenes: [], scene_order: [], current_scene_id: null }, virtual_light: { enabled: true, interpolation_enabled: false, double_trigger: false, double_trigger_delay: 0.5, mapping: {} }, loading: false, selectedArea: areaId });
-      this.refreshActiveSchedule([]);
+      this.setState({ loading: false, loadError: true });
+      this.showToast("Failed to load settings. Reload the area before saving.", true);
     }
   }
 
   async saveSchedules() {
-    if (!this.state.selectedArea) return;
+    if (!this.state.selectedArea || this.state.loading || this.state.loadError) return;
+    const settings = JSON.parse(JSON.stringify({
+      area_id: this.state.selectedArea,
+      schedules: this.state.schedules.map(schedule => this.normalizeSchedule(schedule)),
+      rotation: this.state.rotation,
+      virtual_light: this.state.virtual_light
+    }));
     this.setState({ loading: true });
     try {
       await this._hass.callWS({
         type: "scene_manager/save_schedules",
-        area_id: this.state.selectedArea,
-        schedules: this.state.schedules
+        area_id: settings.area_id,
+        schedules: settings.schedules
       });
       await this._hass.callWS({
         type: "scene_manager/save_rotation_config",
-        area_id: this.state.selectedArea,
-        excluded_scenes: this.state.rotation.excluded_scenes || [],
-        scene_order: this.state.rotation.scene_order || []
+        area_id: settings.area_id,
+        excluded_scenes: settings.rotation.excluded_scenes || [],
+        scene_order: settings.rotation.scene_order || []
       });
       await this._hass.callWS({
         type: "scene_manager/save_virtual_light_config",
-        area_id: this.state.selectedArea,
-        config: this.state.virtual_light
+        area_id: settings.area_id,
+        config: settings.virtual_light
       });
       this.showToast("Settings saved successfully!");
     } catch (e) {
@@ -154,6 +206,7 @@ class SceneManagerPanel extends HTMLElement {
   }
 
   async refreshActiveSchedule(schedules) {
+    const requestId = this._scheduleRequestId = (this._scheduleRequestId || 0) + 1;
     if (!this._hass || !schedules || schedules.length === 0) {
       this.setState({ activeScheduleIndex: null });
       return;
@@ -163,6 +216,7 @@ class SceneManagerPanel extends HTMLElement {
         type: "scene_manager/resolve_active_schedule",
         schedules: schedules
       });
+      if (requestId !== this._scheduleRequestId) return;
       this.setState({ activeScheduleIndex: response.active_index });
     } catch(e) {
       console.warn("Failed to resolve active schedule", e);
@@ -217,7 +271,9 @@ class SceneManagerPanel extends HTMLElement {
   }
 
   updateDoubleTriggerDelay(delay) {
-    this.setState({ virtual_light: { ...this.state.virtual_light, double_trigger_delay: parseFloat(delay) || 0.5 } });
+    const parsed = Number.parseFloat(delay);
+    this.setState({ virtual_light: { ...this.state.virtual_light,
+      double_trigger_delay: Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 5) : 0.5 } });
   }
 
   toggleInterpolation(enabled) {
@@ -258,13 +314,20 @@ class SceneManagerPanel extends HTMLElement {
 
   updateSchedule(index, field, value, shouldRender = true) {
     const newSchedules = [...this.state.schedules];
-    newSchedules[index] = { ...newSchedules[index], [field]: value };
+    newSchedules[index] = this.normalizeSchedule({ ...newSchedules[index], [field]: value });
     if (shouldRender) {
       this.setState({ schedules: newSchedules });
       this.refreshActiveSchedule(newSchedules);
     } else {
       this.state.schedules = newSchedules;
     }
+  }
+
+  normalizeSchedule(schedule) {
+    if (schedule.start_type === 'bounded_sun' && !schedule.start_limit_time) {
+      return { ...schedule, start_limit_time: '18:00' };
+    }
+    return { ...schedule };
   }
 
   dragStart(e, index) {
@@ -280,10 +343,11 @@ class SceneManagerPanel extends HTMLElement {
 
   drop(e, targetIndex) {
     e.preventDefault();
-    if (this.draggedItem === null || this.draggedItem === targetIndex) return;
+    if (!Number.isInteger(this.draggedItem) || this.draggedItem === targetIndex) return;
     
     const allScenes = this.state.selectedArea ? this.getScenesForArea(this.state.selectedArea) : [];
-    let orderedSceneIds = [...(this.state.rotation.scene_order || [])];
+    let orderedSceneIds = [...new Set(this.state.rotation.scene_order || [])]
+      .filter(id => allScenes.some(scene => scene.id === id));
     
     allScenes.forEach(scene => {
       if (!orderedSceneIds.includes(scene.id)) {
@@ -323,7 +387,7 @@ class SceneManagerPanel extends HTMLElement {
         
         ${currentType === 'time' ? `
           <label>Time:</label>
-          <input type="time" class="input-text" value="${timeValue}" onchange="this.getRootNode().host.updateSchedule(${index}, 'start_time', this.value, false)">
+          <input type="time" class="input-text" value="${this.escapeHtml(timeValue)}" onchange="this.getRootNode().host.updateSchedule(${index}, 'start_time', this.value, false)">
         ` : `
           <label>Event:</label>
           <select class="input-select" onchange="this.getRootNode().host.updateSchedule(${index}, 'start_sun_event', this.value)">
@@ -331,7 +395,7 @@ class SceneManagerPanel extends HTMLElement {
             <option value="sunset" ${sunEventValue === 'sunset' ? 'selected' : ''}>Sunset</option>
           </select>
           <label>Offset (min):</label>
-          <input type="number" class="input-text short" value="${offsetValue}" onchange="this.getRootNode().host.updateSchedule(${index}, 'start_offset', parseInt(this.value) || 0, false)">
+          <input type="number" class="input-text short" value="${this.escapeHtml(offsetValue)}" onchange="this.getRootNode().host.updateSchedule(${index}, 'start_offset', parseInt(this.value) || 0, false)">
         `}
       </div>
       ${currentType === 'bounded_sun' ? `
@@ -349,7 +413,7 @@ class SceneManagerPanel extends HTMLElement {
         </select>
         ${limitType !== 'none' ? `
           <label>Time:</label>
-          <input type="time" class="input-text" value="${limitTime}" onchange="this.getRootNode().host.updateSchedule(${index}, 'start_limit_time', this.value, false)">
+          <input type="time" class="input-text" value="${this.escapeHtml(limitTime)}" onchange="this.getRootNode().host.updateSchedule(${index}, 'start_limit_time', this.value, false)">
         ` : ''}
       </div>
       ` : ''}
@@ -358,7 +422,7 @@ class SceneManagerPanel extends HTMLElement {
 
   renderScheduleCard(schedule, index, availableScenes) {
     const sceneOptions = availableScenes.map(scene => 
-      `<option value="${scene.id}" ${schedule.scene_id === scene.id ? 'selected' : ''}>${scene.name}</option>`
+      `<option value="${scene.id}" ${schedule.scene_id === scene.id ? 'selected' : ''}>${this.escapeHtml(scene.name)}</option>`
     ).join('');
 
     return `
@@ -391,7 +455,7 @@ class SceneManagerPanel extends HTMLElement {
     const availableScenes = this.state.selectedArea ? this.getScenesForArea(this.state.selectedArea) : [];
 
     const areaOptions = areas.map(area => 
-      `<option value="${area.area_id}" ${this.state.selectedArea === area.area_id ? 'selected' : ''}>${area.name}</option>`
+      `<option value="${area.area_id}" ${this.state.selectedArea === area.area_id ? 'selected' : ''}>${this.escapeHtml(area.name)}</option>`
     ).join('');
 
     const schedulesHtml = this.state.schedules.map((schedule, idx) => 
@@ -694,7 +758,7 @@ class SceneManagerPanel extends HTMLElement {
       
       ${this.state.toastMessage ? `
         <div class="toast ${this.state.toastError ? 'error' : ''}">
-          ${this.state.toastMessage}
+          ${this.escapeHtml(this.state.toastMessage)}
         </div>
       ` : ''}
 
@@ -739,7 +803,7 @@ class SceneManagerPanel extends HTMLElement {
           <div style="padding-top: 16px;">
             <p style="margin-top:0;"><strong>Currently Active Scene:</strong> ${
               this.state.rotation.current_scene_id 
-              ? (availableScenes.find(s => s.id === this.state.rotation.current_scene_id)?.name || this.state.rotation.current_scene_id)
+              ? this.escapeHtml(availableScenes.find(s => s.id === this.state.rotation.current_scene_id)?.name || this.state.rotation.current_scene_id)
               : "<em>None tracked</em>"
             }</p>
             <p style="margin-bottom: 8px; color: var(--secondary-text-color);">Select which scenes are included when pressing a cycle button:</p>
@@ -749,7 +813,7 @@ class SceneManagerPanel extends HTMLElement {
                 let sceneOrder = this.state.rotation.scene_order || [];
                 sceneOrder.forEach(sceneId => {
                   const scene = availableScenes.find(s => s.id === sceneId);
-                  if (scene) orderedScenes.push(scene);
+                  if (scene && !orderedScenes.some(item => item.id === scene.id)) orderedScenes.push(scene);
                 });
                 availableScenes.forEach(scene => {
                   if (!orderedScenes.some(s => s.id === scene.id)) {
@@ -765,7 +829,7 @@ class SceneManagerPanel extends HTMLElement {
                     <input type="checkbox" style="width:16px; height:16px; margin:0;"
                            ${!(this.state.rotation.excluded_scenes || []).includes(scene.id) ? 'checked' : ''} 
                            onchange="this.getRootNode().host.toggleRotationInclusion('${scene.id}')">
-                    <span>${scene.name}</span>
+                    <span>${this.escapeHtml(scene.name)}</span>
                   </div>
                 `).join('');
               }).bind(this)()}
@@ -793,7 +857,7 @@ class SceneManagerPanel extends HTMLElement {
                   <select class="input-select" style="max-width: 250px; flex: 1;" id="copy-area-select">
                     <option value="" disabled selected>Select an Area...</option>
                     ${areas.filter(a => a.area_id !== this.state.selectedArea).map(area => 
-                      `<option value="${area.area_id}">${area.name}</option>`
+                      `<option value="${area.area_id}">${this.escapeHtml(area.name)}</option>`
                     ).join('')}
                   </select>
                   <button class="btn btn-secondary" onclick="this.getRootNode().host.copyScheduleFrom(this.previousElementSibling.value)">Copy Times</button>
@@ -866,7 +930,7 @@ class SceneManagerPanel extends HTMLElement {
                           <input type="number" min="0" max="100" style="width: 50px; padding: 4px;" placeholder="%" 
                                  value="${this.state.virtual_light?.mapping?.[scene.id] ?? ''}"
                                  onchange="this.getRootNode().host.updateInterpolationMapping('${scene.id}', this.value)">
-                          <span style="font-size:0.9em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${scene.name}">% &mdash; ${scene.name}</span>
+                          <span style="font-size:0.9em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${this.escapeHtml(scene.name)}">% &mdash; ${this.escapeHtml(scene.name)}</span>
                         </div>
                       `).join('')}
                     </div>
@@ -878,7 +942,7 @@ class SceneManagerPanel extends HTMLElement {
         </div>
           
           <div class="actions">
-            <button class="btn" onclick="this.getRootNode().host.saveSchedules()" ${this.state.loading ? 'disabled' : ''}>
+            <button class="btn" onclick="this.getRootNode().host.saveSchedules()" ${this.state.loading || this.state.loadError ? 'disabled' : ''}>
               <svg style="width:20px;height:20px;fill:currentColor;margin-right:4px;" viewBox="0 0 24 24"><path d="M15,9H5V5H15M12,19A3,3 0 0,1 9,16A3,3 0 0,1 12,13A3,3 0 0,1 15,16A3,3 0 0,1 12,19M17,3H5C3.89,3 3,3.9 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V7L17,3Z" /></svg>
               Save Changes
             </button>

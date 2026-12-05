@@ -1,5 +1,6 @@
 """Services for Scene Manager."""
 import logging
+import asyncio
 from datetime import datetime, timedelta
 
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -34,6 +35,7 @@ ADAPTIVE_SCHEMA = vol.Schema({
     vol.Optional(CONF_TRANSITION, default=0.5): vol.Coerce(float),
 })
 from .store import SceneManagerStore
+from .runtime import area_command_is_current, cancel_area_retry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,8 +51,8 @@ def resolve_time(hass: HomeAssistant, time_type: str, time_str: str, sun_event: 
         event_time = get_astral_event_date(hass, sun_event, target_date)
         if event_time:
             t = dt_util.as_local(event_time + timedelta(minutes=offset or 0))
-            if time_type == "bounded_sun" and limit_type and limit_type != "none" and limit_time_str:
-                parsed_limit = dt_util.parse_time(limit_time_str)
+            if time_type == "bounded_sun" and limit_type and limit_type != "none":
+                parsed_limit = dt_util.parse_time(limit_time_str or "18:00")
                 if parsed_limit:
                     limit_dt = dt_util.as_local(datetime.combine(target_date, parsed_limit))
                     if limit_type == "earliest":
@@ -106,7 +108,7 @@ async def async_setup_services(hass: HomeAssistant, store: SceneManagerStore):
     # Store cycle state in memory
     hass.data[DOMAIN]["cycle_state"] = {}
 
-    def get_scenes_for_area(area_id: str) -> list[str]:
+    async def get_scenes_for_area(area_id: str) -> list[str]:
         """Return a sorted list of scene entity IDs for a given area based on average brightness."""
         entity_reg = er.async_get(hass)
         scenes = []
@@ -130,14 +132,18 @@ async def async_setup_services(hass: HomeAssistant, store: SceneManagerStore):
                     
             return (total_b / count) if count > 0 else 0.0
             
-        return sorted(scenes, key=_scene_avg_brightness, reverse=True)
+        return await hass.async_add_executor_job(
+            lambda: sorted(scenes, key=_scene_avg_brightness, reverse=True)
+        )
 
-    async def handle_cycle_scene(call: ServiceCall):
+    async def handle_cycle_scene(call: ServiceCall, command_version):
         area_id = call.data[CONF_AREA_ID]
         direction = call.data.get(CONF_DIRECTION, DIRECTION_FORWARD)
         transition = call.data.get(CONF_TRANSITION)
         
-        all_scenes = get_scenes_for_area(area_id)
+        all_scenes = await get_scenes_for_area(area_id)
+        if not area_command_is_current(hass, area_id, command_version):
+            return
         rot_config = store.get_rotation_config(area_id)
         excluded_scenes = rot_config.get("excluded_scenes", [])
         scene_order = rot_config.get("scene_order", [])
@@ -174,7 +180,6 @@ async def async_setup_services(hass: HomeAssistant, store: SceneManagerStore):
                 next_idx = (current_idx - 1) % len(scenes)
                 
         scene_to_activate = scenes[next_idx]
-        state[area_id] = scene_to_activate
         
         _LOGGER.debug("Activating scene %s (index %s)", scene_to_activate, next_idx)
         
@@ -187,12 +192,17 @@ async def async_setup_services(hass: HomeAssistant, store: SceneManagerStore):
         await hass.services.async_call(
             "scene", "turn_on", service_data, blocking=True
         )
+        if not area_command_is_current(hass, area_id, command_version):
+            return
+        state[area_id] = scene_to_activate
         
         if config.get("double_trigger"):
             import asyncio
             async def _double_trigger_scene():
                 try:
                     await asyncio.sleep(config.get("double_trigger_delay", 0.5))
+                    if not area_command_is_current(hass, area_id, command_version):
+                        return
                     await hass.services.async_call("scene", "turn_on", service_data, blocking=True)
                 except asyncio.CancelledError:
                     pass
@@ -210,7 +220,7 @@ async def async_setup_services(hass: HomeAssistant, store: SceneManagerStore):
             "scene_id": scene_to_activate
         })
 
-    async def handle_turn_on_adaptive(call: ServiceCall):
+    async def handle_turn_on_adaptive(call: ServiceCall, command_version):
         area_id = call.data[CONF_AREA_ID]
         transition = call.data.get(CONF_TRANSITION)
         schedules = store.get_area_schedules(area_id)
@@ -225,7 +235,6 @@ async def async_setup_services(hass: HomeAssistant, store: SceneManagerStore):
                 
         if active_scene:
             _LOGGER.debug("Adaptive: Activating scene %s for area %s", active_scene, area_id)
-            hass.data[DOMAIN]["cycle_state"][area_id] = active_scene
             
             service_data = {"entity_id": active_scene}
             if transition is not None:
@@ -236,12 +245,17 @@ async def async_setup_services(hass: HomeAssistant, store: SceneManagerStore):
             await hass.services.async_call(
                 "scene", "turn_on", service_data, blocking=True
             )
+            if not area_command_is_current(hass, area_id, command_version):
+                return
+            hass.data[DOMAIN]["cycle_state"][area_id] = active_scene
             
             if config.get("double_trigger"):
                 import asyncio
                 async def _double_trigger_adaptive():
                     try:
                         await asyncio.sleep(config.get("double_trigger_delay", 0.5))
+                        if not area_command_is_current(hass, area_id, command_version):
+                            return
                         await hass.services.async_call("scene", "turn_on", service_data, blocking=True)
                     except asyncio.CancelledError:
                         pass
@@ -261,9 +275,22 @@ async def async_setup_services(hass: HomeAssistant, store: SceneManagerStore):
         else:
             _LOGGER.warning("Adaptive: No matching schedule found for current time for area %s", area_id)
 
+    locks = {}
+
+    def serialized(handler):
+        async def run(call):
+            area_id = call.data[CONF_AREA_ID]
+            command_version = hass.data[DOMAIN].get("command_versions", {}).get(area_id, 0)
+            lock = locks.setdefault(area_id, asyncio.Lock())
+            async with lock:
+                if area_command_is_current(hass, area_id, command_version):
+                    cancel_area_retry(hass, area_id)
+                    await handler(call, command_version)
+        return run
+
     hass.services.async_register(
-        DOMAIN, SERVICE_CYCLE_SCENE, handle_cycle_scene, schema=CYCLE_SCHEMA
+        DOMAIN, SERVICE_CYCLE_SCENE, serialized(handle_cycle_scene), schema=CYCLE_SCHEMA
     )
     hass.services.async_register(
-        DOMAIN, SERVICE_TURN_ON_ADAPTIVE, handle_turn_on_adaptive, schema=ADAPTIVE_SCHEMA
+        DOMAIN, SERVICE_TURN_ON_ADAPTIVE, serialized(handle_turn_on_adaptive), schema=ADAPTIVE_SCHEMA
     )

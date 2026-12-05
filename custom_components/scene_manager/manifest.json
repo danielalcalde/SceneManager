@@ -2,7 +2,7 @@
   "domain": "scene_manager",
   "name": "Scene Manager",
   "documentation": "https://github.com/yourusername/scenemanager",
-  "dependencies": ["scene", "light", "sun"],
+  "dependencies": ["websocket_api", "scene", "light", "sun"],
   "codeowners": [],
   "requirements": [],
   "iot_class": "local_push",

@@ -7,6 +7,7 @@ from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 from homeassistant.helpers import area_registry as ar
 
 from .const import DOMAIN, SERVICE_TURN_ON_ADAPTIVE
+from .runtime import area_light_entities, begin_area_command
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ async def async_setup_platform(
 
     @callback
     def _async_entity_registry_updated(event: Event) -> None:
-        if event.data.get("action") == "create":
+        if event.data.get("action") in ("create", "update"):
             entity_id = event.data.get("entity_id")
             if entity_id and entity_id.startswith("scene."):
                 entity = entity_reg.async_get(entity_id)
@@ -79,6 +80,7 @@ class AdaptiveSceneSwitch(SwitchEntity):
 
     async def async_turn_on(self, **kwargs):
         """Turn the switch on, triggering the adaptive scene."""
+        begin_area_command(self.hass, self._area_id)
         await self.hass.services.async_call(
             DOMAIN, SERVICE_TURN_ON_ADAPTIVE, {"area_id": self._area_id}
         )
@@ -87,8 +89,11 @@ class AdaptiveSceneSwitch(SwitchEntity):
 
     async def async_turn_off(self, **kwargs):
         """Turn the switch off, turning off all lights in the area."""
-        await self.hass.services.async_call(
-            "light", "turn_off", {"area_id": self._area_id}
-        )
+        begin_area_command(self.hass, self._area_id)
+        entities = area_light_entities(self.hass, self._area_id)
+        if entities:
+            await self.hass.services.async_call(
+                "light", "turn_off", {"entity_id": entities}
+            )
         self._attr_is_on = False
         self.async_write_ha_state()

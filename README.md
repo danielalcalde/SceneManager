@@ -19,14 +19,20 @@ Scene Manager is a custom Home Assistant integration that gives you powerful, UI
 2. Click the three dots in the top right corner and select **Custom repositories**.
 3. Add `https://github.com/danielalcalde/SceneManager` and select **Integration** as the category.
 4. Click **Add**, then search for "Scene Manager" in HACS and click **Download**.
-5. Restart Home Assistant.
-6. The Scene Manager UI will automatically appear in your sidebar.
+5. Add the activation configuration below to `configuration.yaml`.
+6. Restart Home Assistant. The Scene Manager panel appears in your sidebar for administrators.
 
 ### Manual Installation
 1. Download this repository.
 2. Copy the `custom_components/scene_manager` folder to your Home Assistant `config/custom_components/` directory.
-3. Restart Home Assistant.
-4. The Scene Manager UI will automatically appear in your sidebar.
+3. Add the activation configuration below to `configuration.yaml`.
+4. Restart Home Assistant. The Scene Manager panel appears in your sidebar for administrators.
+
+This integration uses YAML configuration. Add this top-level entry once:
+
+```yaml
+scene_manager: {}
+```
 
 ## Usage
 
@@ -38,3 +44,21 @@ Open the "Scene Manager" panel in the sidebar to configure schedules, select whi
 - `scene_manager.cycle_scene`: Cycles to the next/previous scene in the rotation. Accepts a `direction` (`forward` or `backward`).
 
 Both services support an optional `transition` parameter (in seconds) for smooth fading.
+
+Non-light members of interpolated scenes use the nearer scene's state through
+Home Assistant's `scene.apply` action. RGBW and RGBWW lights retain their dedicated
+white channels.
+
+## Running tests
+
+Install the Python dependencies from `requirements_test.txt`, then run:
+
+```sh
+python -m pytest
+node --test tests/panel.test.cjs
+```
+
+The panel tests use Node's built-in test runner and require no npm packages.
+The Python suite includes a temporary localhost HTTP server to check that a clean
+installation serves the bundled frontend. Local investigation files under
+`debug/` are excluded from normal test collection.

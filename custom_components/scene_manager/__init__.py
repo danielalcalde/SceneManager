@@ -1,10 +1,12 @@
 """The Scene Manager integration."""
 import logging
+from pathlib import Path
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.components.frontend import async_register_built_in_panel
 from homeassistant.helpers import discovery
+from homeassistant.components.http import StaticPathConfig
 
 from .const import DOMAIN
 from .store import SceneManagerStore
@@ -30,7 +32,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     # Set up WebSocket API for the frontend
     async_setup_api(hass)
     
-    # Register Sidebar Panel (Expects the JS to be in <config>/www/scene_manager/)
+    # Serve the bundled frontend directly, including on clean HACS installations.
+    await hass.http.async_register_static_paths([
+        StaticPathConfig("/scene_manager_static", str(Path(__file__).parent / "www"), False)
+    ])
     async_register_built_in_panel(
         hass,
         component_name="custom",
@@ -41,7 +46,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         config={
             "_panel_custom": {
                 "name": "scene-manager-panel",
-                "module_url": "/local/scene_manager/scene-manager-panel.js"
+                "module_url": "/scene_manager_static/scene-manager-panel.js"
             }
         }
     )

@@ -6,6 +6,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
+from .validation import PREVIEW_SCHEMA, SCENE_ID, SCHEDULE_SCHEMA, VIRTUAL_LIGHT_SCHEMA
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,8 +36,9 @@ def ws_get_schedules(hass: HomeAssistant, connection: websocket_api.ActiveConnec
 @websocket_api.websocket_command({
     vol.Required("type"): "scene_manager/save_schedules",
     vol.Required("area_id"): str,
-    vol.Required("schedules"): list,
+    vol.Required("schedules"): [SCHEDULE_SCHEMA],
 })
+@websocket_api.require_admin
 @websocket_api.async_response
 async def ws_save_schedules(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict):
     """Handle save schedules command."""
@@ -65,9 +67,10 @@ def ws_get_rotation_state(hass: HomeAssistant, connection: websocket_api.ActiveC
 @websocket_api.websocket_command({
     vol.Required("type"): "scene_manager/save_rotation_config",
     vol.Required("area_id"): str,
-    vol.Optional("excluded_scenes"): list,
-    vol.Optional("scene_order"): list,
+    vol.Optional("excluded_scenes"): [SCENE_ID],
+    vol.Optional("scene_order"): [SCENE_ID],
 })
+@websocket_api.require_admin
 @websocket_api.async_response
 async def ws_save_rotation_config(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict):
     """Handle save rotation config command."""
@@ -94,8 +97,9 @@ def ws_get_virtual_light_config(hass: HomeAssistant, connection: websocket_api.A
 @websocket_api.websocket_command({
     vol.Required("type"): "scene_manager/save_virtual_light_config",
     vol.Required("area_id"): str,
-    vol.Required("config"): dict,
+    vol.Required("config"): VIRTUAL_LIGHT_SCHEMA,
 })
+@websocket_api.require_admin
 @websocket_api.async_response
 async def ws_save_virtual_light_config(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict):
     """Handle save virtual light config command."""
@@ -107,37 +111,30 @@ async def ws_save_virtual_light_config(hass: HomeAssistant, connection: websocke
 @websocket_api.websocket_command({
     vol.Required("type"): "scene_manager/get_scene_brightnesses",
 })
-@callback
-def ws_get_scene_brightnesses(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict):
+@websocket_api.async_response
+async def ws_get_scene_brightnesses(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict):
     """Handle get scene brightnesses command."""
     from .light import _get_scene_entity_states, _get_brightness
     from homeassistant.helpers import entity_registry as er
     
     entity_reg = er.async_get(hass)
-    brightnesses = {}
-    
-    for entity in entity_reg.entities.values():
-        if entity.domain == "scene":
-            scene_id = entity.entity_id
+    scene_ids = [entry.entity_id for entry in entity_reg.entities.values() if entry.domain == "scene"]
+
+    def read_brightnesses():
+        brightnesses = {}
+        for scene_id in scene_ids:
             states = _get_scene_entity_states(hass, scene_id)
-            if not states:
-                brightnesses[scene_id] = 0.0
-                continue
-                
-            total_b = 0
-            count = 0
-            for entity_id, state_dict in states.items():
-                if entity_id.startswith("light."):
-                    total_b += _get_brightness(state_dict)
-                    count += 1
-            
-            brightnesses[scene_id] = (total_b / count) if count > 0 else 0.0
-            
+            values = [_get_brightness(state) for entity_id, state in states.items()
+                      if entity_id.startswith("light.")]
+            brightnesses[scene_id] = sum(values) / len(values) if values else 0.0
+        return brightnesses
+
+    brightnesses = await hass.async_add_executor_job(read_brightnesses)
     connection.send_result(msg["id"], brightnesses)
 
 @websocket_api.websocket_command({
     vol.Required("type"): "scene_manager/resolve_active_schedule",
-    vol.Required("schedules"): list,
+    vol.Required("schedules"): [PREVIEW_SCHEMA],
 })
 @callback
 def ws_resolve_active_schedule(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict):
